@@ -1,0 +1,233 @@
+// ---------------------------- PINES ----------------------------
+const int PinDer = 19;
+const int PinIzq = 18;
+const int PinTrig = 27;
+const int PinEcho = 26;
+
+// ------------------------- PARAMETROS --------------------------
+const float variacionDeDeteccion = 20.0;  // cm: salto de distancia que indica "borde" de un objeto
+const float DIST_MAX = 130.0;             // cm: alcance maximo de deteccion pedido
+const float DIST_INVALIDA = 999.0;        // valor para "no vi nada"
+const unsigned long tiempoDeGiro = 30;    // ms de cada pulso de giro
+const int PWM_GIRO = 200;                 // fuerza del giro (subir si el robot no se mueve)
+const int MAX_PASOS_VUELTA = 200;         // pasos para una vuelta completa -> CALIBRAR
+const int PASOS_REBUSQUEDA = 15;          // medio ancho del barrido corto al acercarse
+const int MIN_PASOS_OBJETO = 2;           // lecturas seguidas para aceptar un objeto (filtra ruido)
+const float velocidad = 30;               // cm/s con los motores al 100% (CALIBRAR)
+const unsigned long PERIODO_AVANCE = 100; // ms: periodo del PWM lento al avanzar
+const float CICLO_AVANCE = 0.5;           // fraccion del periodo con motores encendidos (0.0 - 1.0)
+
+
+// ------------------------- SENSOR ------------------------------
+float leerDistancia(){
+  digitalWrite(PinTrig, LOW);
+  delayMicroseconds(2);
+  digitalWrite(PinTrig, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(PinTrig, LOW);
+
+  // 9000 us ~ 150 cm de ida y vuelta: no tiene sentido esperar mas
+  unsigned long t = pulseIn(PinEcho, HIGH, 9000UL);
+  if (t == 0) return DIST_INVALIDA;
+
+  float distancia = t * 0.0343 / 2;
+  if (distancia > DIST_MAX) return DIST_INVALIDA;
+  return distancia;
+}
+
+
+float mediana(float a, float b, float c){
+  if ((a <= b && b <= c) || (c <= b && b <= a)) return b;
+  if ((b <= a && a <= c) || (c <= a && a <= b)) return a;
+  return c;
+}
+
+
+// Mediana de 3 lecturas: ignora lecturas sueltas erroneas
+float medirDistancia(){
+  float a = leerDistancia(); delay(30);   // pausa para que no se mezclen los ecos
+  float b = leerDistancia(); delay(30);
+  float c = leerDistancia();
+  float d = mediana(a, b, c);
+
+  if (d >= DIST_INVALIDA) Serial.println("Distancia: ---");
+  else { Serial.print("Distancia: "); Serial.print(d, 1); Serial.println(" cm"); }
+  return d;
+}
+
+
+// ------------------------- MOVIMIENTO --------------------------
+// Con PWM lento la velocidad media es (velocidad * ciclo)
+unsigned long tiempoDeAvance(float d){
+  return (d / (velocidad * CICLO_AVANCE)) * 1000;
+}
+
+
+void girarHorario(int ms){
+  analogWrite(PinIzq, PWM_GIRO);
+  delay(ms);
+  analogWrite(PinIzq, 0);
+}
+
+
+void girarAntiHorario(int ms){
+  analogWrite(PinDer, PWM_GIRO);
+  delay(ms);
+  analogWrite(PinDer, 0);
+}
+
+
+// PWM lento "a mano": pulsos con los motores a fondo (torque completo) y pausas
+// entre ellos. La velocidad media baja, pero cada pulso vence la friccion.
+void avanzar(float dist){
+  unsigned long msTotal = tiempoDeAvance(dist);
+  unsigned long msOn = PERIODO_AVANCE * CICLO_AVANCE;
+  unsigned long msOff = PERIODO_AVANCE - msOn;
+  unsigned long ciclos = msTotal / PERIODO_AVANCE;
+
+  for (unsigned long i = 0; i < ciclos; i++){
+    analogWrite(PinDer, 255);
+    analogWrite(PinIzq, 255);
+    delay(msOn);
+    analogWrite(PinDer, 0);
+    analogWrite(PinIzq, 0);
+    delay(msOff);
+  }
+
+  analogWrite(PinDer, 0);
+  analogWrite(PinIzq, 0);
+}
+
+
+// Un paso de giro + espera a que el robot se asiente (si no, el sonar mide con vibracion)
+void girarPaso(bool sentido){
+  if (sentido) girarAntiHorario(tiempoDeGiro);
+  else         girarHorario(tiempoDeGiro);
+  delay(120);
+}
+
+
+void girar(bool sentido, int pasos){
+  for (int i = 0; i < pasos; i++) girarPaso(sentido);
+}
+
+
+// ------------------------- BUSQUEDA ----------------------------
+// Gira paso a paso buscando un objeto MAS CERCANO que lo que hay a sus lados
+// (la canasta). Detecta el borde de entrada (la distancia cae de golpe) y el de
+// salida. Al terminar, deja al robot APUNTANDO al centro del objeto.
+// Devuelve la distancia al objeto, o -1 si no lo encontro.
+float buscar(bool sentido, int maxPasos){
+  float previa = medirDistancia();
+  float minima = DIST_INVALIDA;
+  int pasosDentro = 0;
+  bool dentro = false;
+
+  for (int paso = 0; paso < maxPasos; paso++){
+    girarPaso(sentido);
+    float d = medirDistancia();
+
+    if (!dentro){
+      // Borde de entrada: lectura valida y mucho mas cerca que la anterior
+      if (d < DIST_INVALIDA && (previa - d) > variacionDeDeteccion){
+        dentro = true;
+        minima = d;
+        pasosDentro = 1;
+      }
+    } else {
+      bool sigueEnObjeto = (d < DIST_INVALIDA && (d - minima) <= variacionDeDeteccion);
+
+      if (sigueEnObjeto){
+        pasosDentro++;
+        if (d < minima) minima = d;
+      } else {
+        // Borde de salida
+        if (pasosDentro >= MIN_PASOS_OBJETO){
+          // Estamos un paso pasados del final: volver hasta la mitad del objeto
+          girar(!sentido, (pasosDentro + 1) / 2);
+          Serial.print("Objeto encontrado, ancho en pasos: ");
+          Serial.println(pasosDentro);
+          return minima;
+        }
+        dentro = false;   // fue ruido, seguir buscando
+      }
+    }
+    previa = d;
+  }
+
+  // Termino el barrido sin ver el borde de salida (estaba sobre el objeto)
+  if (dentro && pasosDentro >= MIN_PASOS_OBJETO){
+    girar(!sentido, (pasosDentro - 1) / 2);
+    return minima;
+  }
+  return -1;
+}
+
+
+void proceso(){
+  bool sentido = true;
+  float d = -1;
+  int intentos = 0;
+
+  // 1) Busqueda inicial: vuelta completa; si no hay nada, avanzar un poco y reintentar
+  while (d < 0 && intentos < 5){
+    d = buscar(sentido, MAX_PASOS_VUELTA);
+    if (d < 0){
+      Serial.println("No encontrado, avanzo y reintento");
+      avanzar(30);
+      intentos++;
+    }
+  }
+  if (d < 0){
+    Serial.println("Objetivo no encontrado");
+    return;
+  }
+
+  Serial.print("Se encontro a la distancia: ");
+  Serial.println(d);
+  delay(100);
+
+  // 2) Acercarse: avanzar la mitad, y corregir el rumbo con un barrido corto
+  while (d > 30.0){
+    avanzar(d / 2);
+
+    girar(!sentido, PASOS_REBUSQUEDA);                  // volver atras del objeto
+    float nd = buscar(sentido, 2 * PASOS_REBUSQUEDA);   // y barrer cruzandolo
+    if (nd < 0) nd = buscar(sentido, MAX_PASOS_VUELTA); // lo perdi: busqueda amplia
+    if (nd < 0){
+      Serial.println("Perdi el objetivo");
+      return;
+    }
+
+    d = nd;
+    Serial.println(d);
+    delay(100);
+  }
+
+  Serial.println("Listo para lanzar");
+}
+
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PinDer, OUTPUT);
+  pinMode(PinIzq, OUTPUT);
+  pinMode(PinTrig, OUTPUT);
+  pinMode(PinEcho, INPUT);
+
+  digitalWrite(PinDer, LOW);
+  digitalWrite(PinIzq, LOW);
+  digitalWrite(PinTrig, LOW);
+
+  delay(5000);
+
+  //----------------------------------------------------------//
+
+  proceso();
+}
+
+
+void loop() {
+
+}
+
